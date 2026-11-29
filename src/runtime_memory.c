@@ -724,7 +724,10 @@ static ABI int32_t main_allocate(uint64_t size, uint64_t alignment, int type, in
 /* Largest free direct-memory range in [low,high) at the given alignment. */
 static ABI int32_t direct_available(int64_t low, int64_t high, uint64_t alignment, int64_t *out_start, uint64_t *out_size) {
     if (!alignment) alignment=PAGE;
-    if (!out_start || !out_size || low<0 || high<=low || !valid_alignment(alignment)) return INVALID;
+    /* Like the console, a range with no free direct memory (an empty range too) is ENOMEM: games such as Eyes of
+     * Heaven sum the free space recursively and stop only on ENOMEM. */
+    if (!out_start || !out_size || low<0 || !valid_alignment(alignment)) return INVALID;
+    if (high<=low) return NO_MEMORY;
     uint64_t end=(uint64_t)high<POOL_SIZE ? (uint64_t)high : POOL_SIZE, best=0, best_start=0;
     read_lock();
     for (uint64_t at=(uint64_t)low; at<end;) {
@@ -738,7 +741,7 @@ static ABI int32_t direct_available(int64_t low, int64_t high, uint64_t alignmen
         at=resume>at ? resume : at+PAGE;
     }
     read_unlock();
-    if (!best) return NO_SPACE;
+    if (!best) return NO_MEMORY;
     *out_start=(int64_t)best_start; *out_size=best;
     return 0;
 }
