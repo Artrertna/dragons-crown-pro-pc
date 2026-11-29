@@ -730,7 +730,7 @@ int main(int argc, char **argv) {
 #endif
     int cpu_only = 0, strict_imports = 0, check_imports = 0;
     unsigned timeout_seconds = 0;
-    int skip_launcher = 0, force_launcher = 0, game_child = 0;
+    int skip_launcher = 0, force_launcher = 0, game_child = 0, direct_boot = 0;
     const char *boot=NULL, *content_profile=NULL, *app0=NULL, *user_dir=NULL, *logs_dir=NULL, *log_file=NULL, *launcher_renderer=NULL;
     int first_option = 1;
     if (argc > 1 && strncmp(argv[1], "--", 2)) { boot = argv[1]; first_option = 2; }
@@ -753,9 +753,11 @@ int main(int argc, char **argv) {
             launcher_renderer=argv[++i];
         }
         else if (!strcmp(argv[i], "--dcp-game")) game_child = 1;
+        /* --eoh-direct: boot in this process with no launcher and no launcher network calls (Eyes of Heaven bring-up). */
+        else if (!strcmp(argv[i], "--eoh-direct")) direct_boot = 1;
         else if (!strcmp(argv[i], "--timeout") && i+1<argc) timeout_seconds=(unsigned)strtoul(argv[++i],NULL,10);
         else {
-            fprintf(stderr, "Unknown option: %s\nUsage: %s [boot.bin] [--cpu-only] [--strict-imports] [--check-imports] [--content-profile file] [--app0 dir] [--user dir] [--logs dir] [--log file] [--dcp-skip-launcher] [--launcher] [--launcher-renderer %s] [--timeout seconds]\n       %s --install <PKG or extracted game folder>\n       %s --check-game\n", argv[i], argv[0], LAUNCHER_RENDERER_NAMES, argv[0], argv[0]);
+            fprintf(stderr, "Unknown option: %s\nUsage: %s [boot.bin] [--cpu-only] [--strict-imports] [--check-imports] [--content-profile file] [--app0 dir] [--user dir] [--logs dir] [--log file] [--dcp-skip-launcher] [--eoh-direct] [--launcher] [--launcher-renderer %s] [--timeout seconds]\n       %s --install <PKG or extracted game folder>\n       %s --check-game\n", argv[i], argv[0], LAUNCHER_RENDERER_NAMES, argv[0], argv[0]);
             return 1;
         }
     }
@@ -798,7 +800,8 @@ int main(int argc, char **argv) {
 #ifndef _WIN32
     if (!cpu_only && !check_imports) dcp_video_backend_prepare(1);
 #endif
-    if (!cpu_only && !check_imports && !game_child) {
+    if (direct_boot && !game_child) puts("Startup: direct boot in this process (no launcher)");
+    if (!cpu_only && !check_imports && !game_child && !direct_boot) {
         DcpGraphicsCheck check_graphics=cpu_usable;
         int game_process=0;
 #ifdef _WIN32
@@ -857,7 +860,7 @@ int main(int argc, char **argv) {
     }
     runtime_online_configure(settings_file,user_dir,known_build ? build_key : NULL);
     comms_session_register();
-    const int discord_presence=!check_imports && !cpu_only && discord_presence_start(settings_file,app0);
+    const int discord_presence=!check_imports && !cpu_only && !direct_boot && discord_presence_start(settings_file,app0);
     render_resolution=&dcp_resolutions[dcp_render_resolution(settings_file,paths.image_dir)];
     aspect_ratio=&dcp_aspect_ratios[dcp_aspect_ratio(settings_file,paths.image_dir)];
     render_target=dcp_render_target(render_resolution,aspect_ratio);
