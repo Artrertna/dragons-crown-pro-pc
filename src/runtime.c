@@ -259,6 +259,8 @@ uintptr_t runtime_resolve(const char *name, int is_data) {
     if (font) return font;
     uintptr_t eventflag = runtime_eventflag_resolve(name);
     if (eventflag) return eventflag;
+    uintptr_t eoh = runtime_eoh_resolve(name);
+    if (eoh) return eoh;
     uintptr_t title = runtime_dcp_resolve(name);
     if (title) return title;
     return dcpgpu_resolve(name);
