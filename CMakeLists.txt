@@ -165,6 +165,12 @@ set_source_files_properties(src/discord_presence.cpp PROPERTIES COMPILE_DEFINITI
 set_target_properties(dragons_crown_pro PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(dragons_crown_pro PRIVATE src launcher ${CMAKE_BINARY_DIR}/generated)
 target_compile_options(dragons_crown_pro PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Werror -fno-omit-frame-pointer>)
+# Clang 23 adds -Wunused-but-set-global to -Wall; keep -Werror usable on newer compilers.
+include(CheckCCompilerFlag)
+check_c_compiler_flag(-Wno-unused-but-set-global DCP_HAS_WNO_UNUSED_BUT_SET_GLOBAL)
+if (DCP_HAS_WNO_UNUSED_BUT_SET_GLOBAL)
+    target_compile_options(dragons_crown_pro PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wno-unused-but-set-global>)
+endif()
 target_compile_options(dragons_crown_pro PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
 if (WIN32)
     # Windows 10 1903+ APIs (VirtualAlloc2, MapViewOfFile3).
