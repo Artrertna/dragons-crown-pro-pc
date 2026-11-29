@@ -29,7 +29,11 @@
 #define RTC_INVALID_VALUE ((int32_t)0x80B50002)
 #define HTTP_INVALID_VALUE ((int32_t)0x804311FE)
 #define VOICE_QOS_NOT_AVAILABLE ((int32_t)0x804E0801)
-#define IME_NOT_AVAILABLE ((int32_t)0x80BC0001)
+/* 0x80BC0001 is BUSY: Eyes of Heaven retries a busy keyboard forever, so "not available" is CONNECTION_FAILED. */
+#define IME_NOT_AVAILABLE ((int32_t)0x80BC0004)
+#define IME_BUSY ((int32_t)0x80BC0001)
+#define IME_NOT_OPENED ((int32_t)0x80BC0002)
+#define IME_INVALID_ADDRESS ((int32_t)0x80BC0031)
 #define AJM_NOT_AVAILABLE ((int32_t)0x80930005)
 #define PNGDEC_NOT_AVAILABLE ((int32_t)0x80690001)
 #define PNGENC_NOT_AVAILABLE ((int32_t)0x80690101)
@@ -140,6 +144,19 @@ RETURNS(trophy_icon,TROPHY_NOT_AVAILABLE,"NpTrophy: icons and group info not ava
 RETURNS(rtc_parse,RTC_INVALID_VALUE,"sceRtcParse*: not implemented")
 RETURNS(http_escape,HTTP_INVALID_VALUE,"sceHttpUriEscape: not implemented")
 RETURNS(ime_unavailable,IME_NOT_AVAILABLE,"Ime: on-screen keyboard not available")
+/* The USB keyboard opens like a keyboard that is plugged in and never types: the game's startup waits for this to succeed. */
+static atomic_int ime_keyboard_open;
+static ABI int32_t ime_keyboard_open_fn(int32_t user,const void *param) {
+    (void)user;
+    if (!param) return IME_INVALID_ADDRESS;
+    if (atomic_exchange(&ime_keyboard_open,1)) return IME_BUSY;
+    ONCE("Ime: USB keyboard opened (no key events)");
+    return ORBIS_OK;
+}
+static ABI int32_t ime_keyboard_close_fn(int32_t user) {
+    (void)user;
+    return atomic_exchange(&ime_keyboard_open,0) ? ORBIS_OK : IME_NOT_OPENED;
+}
 RETURNS(ajm_unavailable,AJM_NOT_AVAILABLE,"Ajm: AT9 decoding not implemented yet")
 RETURNS(pngdec_unavailable,PNGDEC_NOT_AVAILABLE,"PngDec: not implemented yet")
 RETURNS(pngenc_unavailable,PNGENC_NOT_AVAILABLE,"PngEnc: not implemented yet")
@@ -225,7 +242,7 @@ static const RuntimeExport exports[]={
 
     {"sceImeParamInit",ok}, {"sceImeOpen",ime_unavailable}, {"sceImeClose",ok}, {"sceImeUpdate",ok},
     {"sceImeSetText",ime_unavailable}, {"sceImeSetCaret",ime_unavailable}, {"sceImeGetPanelSize",ime_unavailable},
-    {"sceImeKeyboardOpen",ime_unavailable}, {"sceImeKeyboardClose",ok},
+    {"sceImeKeyboardOpen",ime_keyboard_open_fn}, {"sceImeKeyboardClose",ime_keyboard_close_fn},
     {"sceAjmInitialize",ajm_unavailable}, {"sceAjmFinalize",ok}, {"sceAjmModuleRegister",ajm_unavailable},
     {"sceAjmModuleUnregister",ok}, {"sceAjmInstanceCreate",ajm_unavailable}, {"sceAjmInstanceDestroy",ok},
     {"sceAjmBatchJobControlBufferRa",ajm_unavailable}, {"sceAjmBatchJobRunBufferRa",ajm_unavailable},
