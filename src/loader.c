@@ -1046,6 +1046,8 @@ int main(int argc, char **argv) {
         HANDLE watchdog_thread=CreateThread(NULL,64*1024,windows_watchdog,NULL,0,NULL);
         if (watchdog_thread) CloseHandle(watchdog_thread);
         else fprintf(stderr,"--timeout: watchdog thread not started (%lu)\n",GetLastError());
+        /* Unattended test runs: a crash ends the process instead of leaving a Windows error or JIT debugger dialog open. */
+        SetErrorMode(GetErrorMode()|SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
     }
 #else
     page_size = (size_t)sysconf(_SC_PAGESIZE);
