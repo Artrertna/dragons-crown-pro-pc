@@ -61,6 +61,7 @@
 #endif
 #ifdef _WIN32
 #include <windows.h>
+#include <tlhelp32.h>
 #include "crash_dump.h"
 #include "module_diagnostics.h"
 #else
@@ -434,6 +435,116 @@ static void watchdog(int sig, siginfo_t *info, void *context) {
     usleep(100000);
     runtime_log_flush();
     _exit(128 + sig);
+}
+#endif
+#ifdef _WIN32
+/* --timeout on Windows: a thread that, when the time runs out, reports where every other thread is and ends the process.
+ * Each thread is suspended only while its context and stack are copied; nothing that takes a lock (stdio, the loader)
+ * runs while one is suspended. Stack values that follow a call instruction in the guest image or in this executable are
+ * listed as likely return addresses. */
+static size_t image_span;
+static unsigned watchdog_seconds;
+enum { WATCHDOG_THREADS=96, WATCHDOG_FRAMES=24, WATCHDOG_STACK=64*1024 };
+typedef struct { DWORD tid; int captured; uint64_t rip, rsp, frames[WATCHDOG_FRAMES]; unsigned frame_count; } WatchdogThread;
+static WatchdogThread watchdog_threads[WATCHDOG_THREADS];
+static uint64_t watchdog_stack[WATCHDOG_STACK/8];
+
+static int after_call(uint64_t value, uintptr_t low, size_t span) {
+    if (value<low+8 || value-low>=span) return 0;
+    const unsigned char *b=(const unsigned char *)(uintptr_t)value;
+    unsigned char code[8];
+    SIZE_T got=0;
+    if (!ReadProcessMemory(GetCurrentProcess(),b-8,code,sizeof(code),&got) || got!=sizeof(code)) return 0;
+    /* code[8-n] is the byte n before the return address */
+    if (code[3]==0xE8) return 1;                                  /* call rel32 */
+    if (code[2]==0xFF && (code[3]&0x38)==0x10) return 1;          /* call [rip+disp32] and similar 6-byte forms */
+    if (code[6]==0xFF && (code[7]&0x38)==0x10) return 1;          /* call reg / call [reg] */
+    if (code[5]==0xFF && (code[6]&0x38)==0x10) return 1;          /* call [reg+disp8] */
+    if (code[1]==0xFF && (code[2]&0x38)==0x10) return 1;          /* call [reg+sib+disp32] */
+    if (code[4]==0xFF && (code[5]&0x38)==0x10) return 1;          /* call [reg+sib+disp8] / REX forms */
+    return 0;
+}
+
+static void watchdog_where(uint64_t address, uintptr_t exe, char *out, size_t size) {
+    if (image && address>=(uintptr_t)image && address-(uintptr_t)image<image_span) {
+        snprintf(out,size,"guest+0x%" PRIx64,address-(uintptr_t)image);
+        return;
+    }
+    HMODULE module=NULL;
+    char name[MAX_PATH];
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)(uintptr_t)address,&module) && GetModuleFileNameA(module,name,sizeof(name))) {
+        const char *base=strrchr(name,'\\');
+        snprintf(out,size,"%s+0x%" PRIx64 "%s",base ? base+1 : name,address-(uint64_t)(uintptr_t)module,
+                 (uintptr_t)module==exe ? " (runtime)" : "");
+        return;
+    }
+    snprintf(out,size,"0x%" PRIx64,address);
+}
+
+static DWORD WINAPI windows_watchdog(LPVOID unused) {
+    (void)unused;
+    Sleep(watchdog_seconds*1000u);
+    const uintptr_t exe=(uintptr_t)GetModuleHandleA(NULL);
+    size_t exe_span=0;
+    {
+        const IMAGE_DOS_HEADER *dos=(const IMAGE_DOS_HEADER *)exe;
+        const IMAGE_NT_HEADERS64 *nt=(const IMAGE_NT_HEADERS64 *)(exe+(uintptr_t)dos->e_lfanew);
+        exe_span=nt->OptionalHeader.SizeOfImage;
+    }
+    const DWORD self=GetCurrentThreadId(), pid=GetCurrentProcessId();
+    unsigned count=0;
+    HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
+    if (snapshot!=INVALID_HANDLE_VALUE) {
+        THREADENTRY32 entry;
+        memset(&entry,0,sizeof(entry));
+        entry.dwSize=sizeof(entry);
+        for (BOOL more=Thread32First(snapshot,&entry); more && count<WATCHDOG_THREADS; more=Thread32Next(snapshot,&entry)) {
+            if (entry.th32OwnerProcessID!=pid || entry.th32ThreadID==self) continue;
+            WatchdogThread *t=&watchdog_threads[count++];
+            t->tid=entry.th32ThreadID;
+            HANDLE thread=OpenThread(THREAD_SUSPEND_RESUME|THREAD_GET_CONTEXT|THREAD_QUERY_LIMITED_INFORMATION,FALSE,t->tid);
+            if (!thread) continue;
+            if (SuspendThread(thread)!=(DWORD)-1) {
+                CONTEXT context;
+                memset(&context,0,sizeof(context));
+                context.ContextFlags=CONTEXT_CONTROL|CONTEXT_INTEGER;
+                if (GetThreadContext(thread,&context)) {
+                    t->captured=1; t->rip=context.Rip; t->rsp=context.Rsp;
+                    SIZE_T got=0;
+                    size_t length=sizeof(watchdog_stack);
+                    while (length>=4096 && !ReadProcessMemory(GetCurrentProcess(),(LPCVOID)(uintptr_t)context.Rsp,watchdog_stack,length,&got))
+                        length/=2;
+                    if (length<4096) got=0;
+                    for (size_t i=0; i<got/8 && t->frame_count<WATCHDOG_FRAMES; ++i) {
+                        const uint64_t value=watchdog_stack[i];
+                        if (after_call(value,(uintptr_t)image,image ? image_span : 0) || after_call(value,exe,exe_span))
+                            t->frames[t->frame_count++]=value;
+                    }
+                }
+                ResumeThread(thread);
+            }
+            CloseHandle(thread);
+        }
+        CloseHandle(snapshot);
+    }
+    runtime_log_mark_crash();
+    printf("STOP: watchdog timeout after %u s; %u other threads:\n",watchdog_seconds,count);
+    for (unsigned i=0; i<count; ++i) {
+        const WatchdogThread *t=&watchdog_threads[i];
+        if (!t->captured) { printf("Thread %lu: context unavailable\n",(unsigned long)t->tid); continue; }
+        char where[MAX_PATH+48];
+        watchdog_where(t->rip,exe,where,sizeof(where));
+        printf("Thread %lu: rip %s rsp 0x%" PRIx64 "\n",(unsigned long)t->tid,where,t->rsp);
+        for (unsigned f=0; f<t->frame_count; ++f) {
+            watchdog_where(t->frames[f],exe,where,sizeof(where));
+            printf("  #%u %s\n",f,where);
+        }
+    }
+    fflush(stdout);
+    runtime_log_flush();
+    TerminateProcess(GetCurrentProcess(),124);
+    return 0;
 }
 #endif
 /* param.sfo lookup: string or integer value of key, 0 when absent. */
@@ -930,7 +1041,12 @@ int main(int argc, char **argv) {
         if (!SetProcessMitigationPolicy(ProcessStrictHandleCheckPolicy,&strict,sizeof(strict)))
             fprintf(stderr,"DCP_STRICT_HANDLES: policy not set (%lu)\n",GetLastError());
     }
-    (void)timeout_seconds; /* no watchdog on Windows */
+    if (timeout_seconds) {
+        watchdog_seconds=timeout_seconds;
+        HANDLE watchdog_thread=CreateThread(NULL,64*1024,windows_watchdog,NULL,0,NULL);
+        if (watchdog_thread) CloseHandle(watchdog_thread);
+        else fprintf(stderr,"--timeout: watchdog thread not started (%lu)\n",GetLastError());
+    }
 #else
     page_size = (size_t)sysconf(_SC_PAGESIZE);
     struct sigaction sa = {0}; sa.sa_sigaction = fault; sa.sa_flags = SA_SIGINFO;
@@ -1068,6 +1184,9 @@ int main(int argc, char **argv) {
     const size_t ultrawide_bytes = ultrawide_wanted ? page_size : 0;
     /* the hook stubs and the widened extents follow the image, within a jump and a rip displacement of it */
     image = allocate(round_page(size) + hook_bytes + ultrawide_bytes);
+#ifdef _WIN32
+    image_span = round_page(size);
+#endif
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
     fclose(f);
     if (runtime_memory_prepare()) {
